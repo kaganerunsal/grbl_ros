@@ -116,9 +116,9 @@ class grbl_node(Node):
         steps_y = self.get_parameter('y_steps')      # axis steps per mm
         steps_z = self.get_parameter('z_steps')      # axis steps per mm
 
-        self.get_logger().warn('  machine_id: ' + str(self.machine_id))
-        self.get_logger().warn('  port:       ' + str(port.get_parameter_value().string_value))
-        self.get_logger().warn('  baudrate:   ' + str(baud.get_parameter_value().integer_value))
+        self.get_logger().warning('  machine_id: ' + str(self.machine_id))
+        self.get_logger().warning('  port:       ' + str(port.get_parameter_value().string_value))
+        self.get_logger().warning('  baudrate:   ' + str(baud.get_parameter_value().integer_value))
 
         self.get_logger().info('Initializing GRBL Device')
         self.machine = grbl(self)
