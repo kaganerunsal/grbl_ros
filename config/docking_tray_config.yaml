@@ -3,7 +3,7 @@
     machine_id: cnc_001
     port: /dev/ttyUSB_dock_motor_Arduino
     baudrate: 115200
-    accleration: 50 # mm / min^2
+    acceleration: 50 # mm / min^2
     x_max: 300  # mm
     y_max: 200  # mm
     z_max: 150  # mm
@@ -14,4 +14,10 @@
     x_steps: 100  # steps / mm
     y_steps: 100  # steps / mm
     z_steps: 100  # steps / mm
+    # --- serial / timing ---
+    status_rate: 5.0        # Hz, how often to poll the machine for its position
+    boot_delay: 2.0         # s, GRBL boot time after opening the port resets the board
+    response_timeout: 5.0   # s, wait for a line's 'ok' / 'error:'
+    homing_timeout: 120.0   # s, $H does not answer until homing completes
+    motion_timeout: 180.0   # s, give up on a move that never returns to Idle
 

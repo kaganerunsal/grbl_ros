@@ -23,6 +23,8 @@ Functions to command the GRBL device.
 The grbl device command functions
 """
 
+import time
+
 from geometry_msgs.msg import Pose
 from geometry_msgs.msg import TransformStamped
 
@@ -33,6 +35,23 @@ import serial
 
 class command(object):
     """Command class to hold all command functions for the grbl device class."""
+
+    # Opening the port toggles DTR, which resets the Arduino. GRBL then needs
+    # a moment to boot before it prints its banner and starts listening.
+    BOOT_DELAY = 2.0
+    # Per-readline timeout. Without this pyserial blocks forever on a missing
+    # response and stalls every caller of send().
+    SERIAL_TIMEOUT = 2.0
+    # Upper bound for a command to produce its terminal 'ok' / 'error:'.
+    # GRBL acknowledges a motion line as soon as it is parsed and queued, not
+    # when the motion finishes, so this only needs to cover parsing.
+    RESPONSE_TIMEOUT = 5.0
+    # $H is the exception: it does not answer until the homing cycle completes.
+    HOMING_TIMEOUT = 120.0
+    # GRBL 1.1 real-time characters. These are single bytes with no terminator;
+    # the firmware picks them out of the serial stream in its RX ISR (serial.c)
+    # so they never reach the line parser and never produce an 'ok'.
+    REALTIME_CHARS = ('?', '!', '~', '\x18')
 
     def startup(self, machine_id, port, baud, acc, maxx, maxy, maxz,
                 spdf, spdx, spdy, spdz, stepsx, stepsy, stepsz):
@@ -76,21 +95,36 @@ class command(object):
         self.limits = [self.x_max, self.y_max, self.z_max]
         # initiates the serial port
         try:
-            self.s = serial.Serial(port=self.port, baudrate=self.baudrate)
+            self.node.get_logger().info(
+                'Opening GRBL serial port ' + str(self.port) +
+                ' at ' + str(self.baudrate) + ' baud')
+            # exclusive=True takes a lock on the tty so a stray screen session or
+            # Arduino serial monitor cannot interleave reads with us
+            self.s = serial.Serial(port=self.port,
+                                   baudrate=self.baudrate,
+                                   timeout=self.SERIAL_TIMEOUT,
+                                   write_timeout=self.SERIAL_TIMEOUT,
+                                   exclusive=True)
+            # opening the port reset the board, so wait for GRBL to come back up
+            # and drop its banner, otherwise it becomes the reply to our first command
+            time.sleep(self.BOOT_DELAY)
+            self.s.reset_input_buffer()
+            self.node.get_logger().info(
+                'GRBL device ready on ' + str(self.port))
             # set movement to Absolute coordinates
             self.ensureMovementMode(True)
             # try to get current position
             self.send('?')
-            # start homing procedure
-            # TODO(flynneva): should this be done at startup?
-            # should probably be configurable by user if they want to or not
-            # self.home()
-            # TODO(flynneva): could cause issues if user is resuming a job
-            # set the current position as the origin (GRBL sometimes starts with z not 0)
-            # self.setOrigin()
-        except serial.serialutil.SerialException:
-            # Could not detect GRBL device on serial port ' + self.port
-            # Are you sure the GRBL device is connected and powered on?
+            # NOTE: homing is driven by docking_control's state machine at
+            # startup, not here, so that a failed home is visible to the
+            # operator instead of silently swallowed during construction.
+        except serial.serialutil.SerialException as err:
+            self.node.get_logger().error(
+                'Could not open GRBL device on ' + str(self.port) + ': ' + str(err))
+            self.node.get_logger().error(
+                'Check the device is connected and powered on, that the udev '
+                'symlink exists, and that no other process holds the port '
+                '(sudo fuser -v ' + str(self.port) + ')')
             return
 
     def shutdown(self):
@@ -99,48 +133,120 @@ class command(object):
         # close the serial connection
         self.s.close()
 
-    def send(self, gcode):
+    def send(self, gcode, timeout=None):
         """
         Send some specified GCODE to the GRBL machine.
 
         Args:
         ----
             gcode (str): GCODE string to send
+            timeout (float): seconds to wait for the terminal response.
+                Defaults to RESPONSE_TIMEOUT, or HOMING_TIMEOUT for $H.
 
         Return:
         ------
-            str: response of GRBL device to GCODE
+            str: terminal response of the GRBL device ('ok', 'error:N', or a
+                status report for '?')
 
         """
         # TODO(evanflynn): need to add some input checking to make sure its valid GCODE
-        if(len(gcode) > 0):
-            responses = []
-            if(self.mode == self.MODE.NORMAL):
-                self.s.write(str.encode(gcode + '\n'))
-                # wait until receive response with EOL character
-                r = self.s.readline().decode('utf-8').strip()
-                if(len(r) > 0):
-                    responses.append(r)
-                # check to see if there are more lines in waiting
-                while (self.s.inWaiting() > 0):
-                    responses.append(self.s.readline().decode('utf-8').strip())
-                self.handle_responses(responses, gcode)
-                # last response should always be the state of grbl
-                return responses[-1]
-            elif(self.mode == self.MODE.DEBUG):
-                # in debug mode just return the GCODE that was input
-                return 'Sent: ' + gcode
-        else:
+        if(len(gcode) == 0):
             return 'MISSING_GCODE'
+        if(self.mode == self.MODE.DEBUG):
+            # in debug mode just return the GCODE that was input
+            return 'Sent: ' + gcode
+        if(self.mode != self.MODE.NORMAL):
+            return 'UNDEFINED GRBL MODE'
+        if(self.s is None):
+            return 'error:no serial connection'
+
+        cmd = gcode.strip()
+        # one response per command only holds if nobody interleaves with us
+        with self._serial_lock:
+            try:
+                if(cmd in self.REALTIME_CHARS):
+                    return self._send_realtime(cmd)
+                return self._send_line(cmd, timeout)
+            except serial.serialutil.SerialException as err:
+                self.node.get_logger().error(
+                    'Serial error while sending [ ' + str(cmd) + ' ]: ' + str(err))
+                return 'error:serial'
+
+    def _send_realtime(self, cmd):
+        """
+        Send a GRBL real-time command byte.
+
+        Real-time characters carry no line terminator. GRBL's RX interrupt
+        pulls them straight out of the stream, so they never reach the line
+        parser and never produce an 'ok'. Appending a newline (as this used to)
+        queues an empty line, which GRBL answers with a spurious 'ok' that
+        every following command then reads as its own response.
+        """
+        self.s.write(str.encode(cmd))
+        if(cmd == '\x18'):
+            # soft reset reboots the firmware, so wait it out and drop the banner
+            time.sleep(self.BOOT_DELAY)
+            self.s.reset_input_buffer()
+            return 'ok'
+        if(cmd != '?'):
+            # ! (feed hold) and ~ (cycle start) produce no output at all
+            return 'ok'
+        # ? is answered with a single status report line
+        deadline = time.monotonic() + self.SERIAL_TIMEOUT
+        while(time.monotonic() < deadline):
+            line = self.s.readline().decode('utf-8', errors='replace').strip()
+            if(len(line) == 0):
+                continue
+            self.handle_responses([line], cmd)
+            if(line.startswith('<')):
+                return line
+        self.node.get_logger().warn(
+            'Timed out waiting for a status report from the GRBL device')
+        return 'error:timeout'
+
+    def _send_line(self, cmd, timeout=None):
+        """
+        Send a line of GCODE and read until GRBL's terminal response.
+
+        GRBL answers every accepted line with exactly one 'ok' or 'error:N'
+        (see report_status_message in the firmware's report.c). Anything it
+        emits in between -- status reports, [MSG:..] notices, alarms -- is
+        informational, so it is handled as it arrives and the read continues.
+        This is what keeps the response stream in sync with the commands.
+        """
+        if(timeout is None):
+            # $H does not answer until the whole homing cycle has finished
+            timeout = self.HOMING_TIMEOUT if cmd.startswith('$H') else self.RESPONSE_TIMEOUT
+        self.s.write(str.encode(cmd + '\n'))
+        deadline = time.monotonic() + timeout
+        while(time.monotonic() < deadline):
+            line = self.s.readline().decode('utf-8', errors='replace').strip()
+            if(len(line) == 0):
+                # GRBL frames with \r\n and its banner opens with a blank line
+                continue
+            self.handle_responses([line], cmd)
+            if(line.startswith('ok') or
+               line.startswith('error:') or
+               line.startswith('ALARM:')):
+                return line
+        self.node.get_logger().error(
+            'Timed out after ' + str(timeout) + 's waiting for a response to [ ' +
+            str(cmd) + ' ]')
+        return 'error:timeout'
 
     def handle_responses(self, responses, cmd):
         # iterate over each response line
         for line in responses:
-            if(line.find('ok') == -1):
-                self.node.get_logger().info('[ ' + str(cmd) + ' ] ' + str(line))
-            # check if line is grbl status report
-            if(line[0] == '<'):
+            if(len(line) == 0):
+                continue
+            if(line.startswith('<')):
+                # grbl status report
                 self.parse_status(line)
+            elif(line.startswith('error:') or line.startswith('ALARM:')):
+                self.node.get_logger().error(
+                    '[ ' + str(cmd) + ' ] ' + str(self.decodeStatus(line)))
+            elif(line.find('ok') == -1):
+                self.node.get_logger().info('[ ' + str(cmd) + ' ] ' + str(line))
 
     def parse_status(self, status):
         try:
@@ -167,7 +273,7 @@ class command(object):
                 'Received status from machine does not have required fields')
             self.node.get_logger().warn(
                 'Status should always include machine state and current position')
-            self.node.get_logger().warn('Received: %s'.format(str(status)))
+            self.node.get_logger().warn('Received: ' + str(status))
 
     def handle_current_pose(self, pose):
         transforms = []

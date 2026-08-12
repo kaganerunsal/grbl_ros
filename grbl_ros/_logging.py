@@ -69,14 +69,51 @@ class logging(object):
         return pose
 
     def decodeStatus(self, status):
-        if('error' in status):
-            err = status.split(':', 1)[1]
-            if(type(err) == int()):
-                return self.STATUS(int(status.split(':', 1)[1])).name
-            else:
-                return err
-        else:
+        """
+        Turn a raw GRBL response into something readable in the terminal.
+
+        'error:9' on its own is unhelpful when it scrolls past at 3am; this
+        turns it into 'error:9 (LOCKED_OUT) - G-code locked out during alarm or
+        jog state. Home the machine ($H) or unlock it ($X).'
+        """
+        if(':' not in status):
             return status
+        prefix, _, code = status.partition(':')
+        code = code.strip()
+        if(not code.isdigit()):
+            return status
+        code = int(code)
+        if(prefix.startswith('ALARM')):
+            return '{} ({})'.format(status, self.ALARM_HINTS.get(code, 'unknown alarm'))
+        try:
+            name = self.STATUS(code).name
+        except ValueError:
+            return status
+        hint = self.STATUS_HINTS.get(code)
+        if(hint is None):
+            return '{} ({})'.format(status, name)
+        return '{} ({}) - {}'.format(status, name, hint)
+
+    # Extra context for the error codes this machine actually hits, so the
+    # terminal explains what to do instead of just printing a number.
+    STATUS_HINTS = {
+        3: "Grbl '$' system command was not recognized.",
+        5: 'Homing is not enabled in the firmware settings ($22).',
+        8: "Grbl '$' command cannot be used unless Grbl is IDLE.",
+        9: 'G-code locked out during alarm or jog state. '
+           'Home the machine ($H) or unlock it ($X).',
+        10: 'Soft limits ($20) cannot be enabled without homing ($22) also enabled.',
+    }
+
+    ALARM_HINTS = {
+        1: 'Hard limit triggered. Machine position is likely lost. Re-home ($H).',
+        2: 'Target exceeds the soft limit. Check the commanded position '
+           'against $130-$132.',
+        3: 'Reset while in motion. Machine position is lost. Re-home ($H).',
+        8: 'Homing failed. Could not find the limit switch within the search '
+           'distance ($25/$27).',
+        9: 'Homing failed. Could not clear the limit switch on pull-off.',
+    }
 
     class MODE(IntEnum):
         """Operation modes of the GRBL device, helpful for debugging."""

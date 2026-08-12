@@ -47,6 +47,12 @@ class grbl_node(Node):
 
     """
 
+    # how often to ask the machine where it is (seconds)
+    STATUS_PERIOD = 0.2
+    # give up on a goal whose motion never reports Idle again. Homing is the
+    # longest legitimate move, so this has to clear a full homing cycle.
+    MOTION_TIMEOUT = 180.0
+
     def __init__(self):
         # TODO(evanflynn): init node with machine_id param input or arg
         super().__init__('grbl_device')
@@ -69,6 +75,19 @@ class grbl_node(Node):
                 ('x_steps', 100),  # mm
                 ('y_steps', 100),  # mm
                 ('z_steps', 100),  # mm
+                # how often to poll the machine for its position (Hz)
+                ('status_rate', 5.0),
+                # seconds to wait after opening the port for GRBL to boot.
+                # Opening the port toggles DTR, which resets the board.
+                ('boot_delay', 2.0),
+                # seconds to wait for a single line's 'ok' / 'error:'
+                ('response_timeout', 5.0),
+                # seconds to wait for $H, which does not answer until the
+                # homing cycle has finished
+                ('homing_timeout', 120.0),
+                # seconds before a goal whose motion never returns to Idle
+                # is given up on
+                ('motion_timeout', 180.0),
             ])
 
         self.machine_id = self.get_parameter('machine_id').get_parameter_value().string_value
@@ -84,16 +103,22 @@ class grbl_node(Node):
         # Initialize Actions
         self.action_done_event = Event()
         self.callback_group = ReentrantCallbackGroup()
+        # both servers need the reentrant group: with the default (mutually
+        # exclusive) group a send_gcode_file goal deadlocks waiting on the
+        # send_gcode_cmd goals it spawns. Serial access itself is made safe by
+        # the lock inside machine.send(), not by the callback group.
         self.action_send_gcode_ = ActionServer(
                 self,
                 SendGcodeCmd,
                 self.machine_id + '/send_gcode_cmd',
-                self.gcodeCallback)
+                self.gcodeCallback,
+                callback_group=self.callback_group)
         self.action_send_gcode_file_ = ActionServer(
                 self,
                 SendGcodeFile,
                 self.machine_id + '/send_gcode_file',
-                self.streamCallback)
+                self.streamCallback,
+                callback_group=self.callback_group)
         self.action_client_send_gcode_ = ActionClient(
                 self,
                 SendGcodeCmd,
@@ -107,7 +132,7 @@ class grbl_node(Node):
         acc = self.get_parameter('acceleration')    # axis acceleration (mm/s^2)
         max_x = self.get_parameter('x_max')           # workable travel (mm)
         max_y = self.get_parameter('y_max')           # workable travel (mm)
-        max_z = self.get_parameter('x_max')           # workable travel (mm)
+        max_z = self.get_parameter('z_max')           # workable travel (mm)
         default_speed = self.get_parameter('default_v')   # mm/min
         speed_x = self.get_parameter('x_max_v')     # mm/min
         speed_y = self.get_parameter('y_max_v')     # mm/min
@@ -120,8 +145,20 @@ class grbl_node(Node):
         self.get_logger().warning('  port:       ' + str(port.get_parameter_value().string_value))
         self.get_logger().warning('  baudrate:   ' + str(baud.get_parameter_value().integer_value))
 
+        # timings, overridable from the config yaml
+        self.STATUS_PERIOD = 1.0 / max(
+            0.1, self.get_parameter('status_rate').get_parameter_value().double_value)
+        self.MOTION_TIMEOUT = self.get_parameter(
+            'motion_timeout').get_parameter_value().double_value
+
         self.get_logger().info('Initializing GRBL Device')
         self.machine = grbl(self)
+        self.machine.BOOT_DELAY = self.get_parameter(
+            'boot_delay').get_parameter_value().double_value
+        self.machine.RESPONSE_TIMEOUT = self.get_parameter(
+            'response_timeout').get_parameter_value().double_value
+        self.machine.HOMING_TIMEOUT = self.get_parameter(
+            'homing_timeout').get_parameter_value().double_value
         self.get_logger().info('Starting up GRBL Device...')
         self.machine.startup(self.machine_id,
                              port.get_parameter_value().string_value,
@@ -155,7 +192,22 @@ class grbl_node(Node):
             # TODO(evanflynn): set this to a different color so it stands out?
             self.get_logger().info('Node running in `debug` mode')
             self.get_logger().info('GRBL device operation may not function as expected')
+            self.get_logger().info(
+                'In `debug` mode no serial traffic happens: every gcode goal is '
+                'accepted and echoed back, so the tray will not move')
             self.machine.mode = self.machine.MODE.DEBUG
+
+        # Poll the machine for its status so position is published continuously.
+        # Without this, `?` is only ever sent from inside a gcode goal, so
+        # machine_position goes stale the moment the machine is idle.
+        if(self.machine.mode == self.machine.MODE.NORMAL):
+            self.status_timer_ = self.create_timer(
+                self.STATUS_PERIOD,
+                self.statusCallback,
+                callback_group=self.callback_group)
+            self.get_logger().info(
+                'Publishing ' + self.machine_id + '/machine_position at ' +
+                str(round(1.0 / self.STATUS_PERIOD)) + ' Hz')
 
     def poseCallback(self, request, response):
         self.machine.moveTo(request.position.x,
@@ -172,36 +224,73 @@ class grbl_node(Node):
 
         """
         result = SendGcodeCmd.Result()
-        status = self.machine.send(str(goal_handle.request.command))
-        if(status.find('error') > -1):
-            # grbl device returned error code
-            # decode error
-            self.decode_error(status)
+        cmd = str(goal_handle.request.command)
+        status = self.machine.send(cmd)
+        if(not status):
+            # send() always returns a string, but never let a None slip through
+            # into the string matching below and abort the goal with a traceback
+            status = 'error:no response'
+        if(status.find('error') > -1 or status.startswith('ALARM:')):
+            # grbl device returned an error or dropped into alarm
+            self.get_logger().error(
+                'Command [ ' + cmd + ' ] rejected: ' + str(self.machine.decodeStatus(status)))
+            goal_handle.abort()
             result.success = False
         elif(status.find('ok') > -1):
-            # grbl device running command
-            # check state
+            # grbl device accepted the command
+            # 'ok' only means it was parsed and queued, so wait out the motion
             self.machine.send(str('?'))
             if(self.machine.state.name.upper() == self.machine.STATE.RUN.name):
                 # machine still running command
                 # wait until machine is idle
                 status_msg = SendGcodeCmd.Feedback()
+                deadline = time.monotonic() + self.MOTION_TIMEOUT
                 while self.machine.state.name.upper() == self.machine.STATE.RUN.name:
+                    if(goal_handle.is_cancel_requested):
+                        self.get_logger().warn(
+                            'Cancel requested during [ ' + cmd + ' ], feed holding')
+                        self.machine.send('!')
+                        goal_handle.canceled()
+                        result.success = False
+                        return result
+                    if(time.monotonic() > deadline):
+                        self.get_logger().error(
+                            'Command [ ' + cmd + ' ] still running after ' +
+                            str(self.MOTION_TIMEOUT) + 's, giving up')
+                        goal_handle.abort()
+                        result.success = False
+                        return result
                     # poll status, publish position
                     time.sleep(0.01)
                     self.machine.send(str('?'))
-                    status_msg.status = 'Running ' + str(goal_handle.request.command)
+                    status_msg.status = 'Running ' + cmd
                     goal_handle.publish_feedback(status_msg)
-            # elif(self.machine.state.name.upper() == self.machine.STATE.ALARM.name):
-                # machine alarm is still active
-                # self.get_logger().warn('ALARM')
             goal_handle.succeed()
             result.success = True
         else:
-            # grbl device returned unknown
-            self.get_logger().warn(status)
+            # grbl device returned something we do not recognise as terminal.
+            # abort explicitly: returning without setting the goal state makes
+            # rclpy log 'Goal state not set, assuming aborted' with no clue why.
+            self.get_logger().warn(
+                'Unrecognised response to [ ' + cmd + ' ]: "' + str(status) + '"')
+            goal_handle.abort()
             result.success = False
         return result
+
+    def statusCallback(self):
+        """
+        Poll the machine for its status on a timer.
+
+        `?` is answered with a status report, which parse_status turns into the
+        machine_position / state publications. Without this the position is only
+        ever refreshed while a gcode goal happens to be running.
+        """
+        if(self.machine.mode != self.machine.MODE.NORMAL or not self.machine.s):
+            return
+        try:
+            self.machine.send('?')
+        except Exception as err:  # noqa: BLE001 - a timer must never die
+            self.get_logger().error('Status poll failed: ' + str(err))
 
     def streamCallback(self, goal_handle):
         """
@@ -226,12 +315,23 @@ class grbl_node(Node):
             line = raw_line.strip()  # strip all EOL characters for consistency
             gcode_msg.command = line
             status_msg = SendGcodeFile.Feedback()
+            # arm the event before sending: it is only ever set, so leaving it
+            # set from the previous line made every later wait() return at once
+            # and the file streamed without waiting for anything
+            self.action_done_event.clear()
             # send gcode line to action server
             send_goal_future = self.action_client_send_gcode_.send_goal_async(
                     gcode_msg, feedback_callback=self.file_feedback)
             send_goal_future.add_done_callback(self.line_response_callback)
             # wait for send gcode action to be done
-            self.action_done_event.wait()
+            if not self.action_done_event.wait(timeout=self.MOTION_TIMEOUT):
+                self.get_logger().error(
+                    'Timed out waiting for line ' + str(line_num) + ' [ ' +
+                    str(line) + ' ], aborting file')
+                goal_handle.abort()
+                result.success = False
+                f.close()
+                return result
 
             status_msg = SendGcodeFile.Feedback()
 
@@ -267,10 +367,18 @@ class grbl_node(Node):
     def stopCallback(self, request, response):
         # stop steppers
         if request.data == 's':
+            self.get_logger().info('Disabling steppers')
             self.machine.disableSteppers()
             # fire steppers
         elif request.data == 'f':
+            self.get_logger().info('Enabling steppers')
             self.machine.enableSteppers()
+        else:
+            self.get_logger().warn(
+                "Unknown stop request '" + str(request.data) + "', expected 's' or 'f'")
+        # rclpy requires the response object back; returning None (as this used
+        # to) raises inside the service handler on every call
+        return response
 
 
 def main(args=None):

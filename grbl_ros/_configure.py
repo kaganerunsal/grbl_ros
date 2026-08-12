@@ -32,26 +32,26 @@ class configure(object):
 
     def setOrigin(self, x=0, y=0, z=0):
         # set current position to be (0,0,0), or a custom (x,y,z)
-        gcode = 'G92 x{} y{} z{}\n'.format(x, y, z)
-        self.send(self, gcode)
+        gcode = 'G92 x{} y{} z{}'.format(x, y, z)
+        self.send(gcode)
         # update our internal location
         self.pos = [x, y, z]
 
     def clearAlarm(self):
         """Clear the alarm on the GRBL machine."""
-        return self.send(self, r'\$X')
+        return self.send('$X')
 
     def enableSteppers(self):
         """Enable the motors on the GRBL machine."""
-        return self.send(self, 'M17')
+        return self.send('M17')
 
     def feedHold(self):
         """Feed hold the GRBL machine."""
-        return self.send(self, r'\!')
+        return self.send('!')
 
     def disableSteppers(self):
         """Disable the motors on the GRBL machine."""
-        return self.send(self, 'M17')
+        return self.send('M18')
 
     def ensureMovementMode(self, absoluteMode=True):
         # GRBL has two movement modes
@@ -59,8 +59,8 @@ class configure(object):
         if self.abs_move == absoluteMode:
             return
         self.abs_move = absoluteMode
-        if absoluteMode:
-            self.s.write(b'G90\r\n')  # absolute movement mode
-        else:
-            self.s.write(b'G91\r\n')  # relative movement mode
-            self.s.readline()
+        # route through send() so the 'ok' is consumed like any other command.
+        # writing this directly with a \r\n terminator left GRBL's reply (two of
+        # them, since \r and \n each end a line) sitting in the buffer, which
+        # desynced every response from then on.
+        return self.send('G90' if absoluteMode else 'G91')

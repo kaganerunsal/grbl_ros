@@ -32,6 +32,8 @@ code from the grbl device code.
 
 """
 
+import threading
+
 from ._command import command
 from ._configure import configure
 from ._control import control
@@ -46,6 +48,14 @@ class grbl(control, command, configure, logging):
         self.state = self.STATE.ALARM  # initalize to alarm state for safety
         self.node = node  # so we can pass info to ROS
         self.s = None    # serial port object
+        # GRBL speaks one response per command, so every write+read pair has to
+        # be atomic. Action goals and the status timer both call send().
+        self._serial_lock = threading.RLock()
+        # Serial timings. Defaults live on the command mixin; the node
+        # overwrites these from ROS parameters so they can be tuned per machine.
+        self.BOOT_DELAY = command.BOOT_DELAY
+        self.RESPONSE_TIMEOUT = command.RESPONSE_TIMEOUT
+        self.HOMING_TIMEOUT = command.HOMING_TIMEOUT
         self.abs_move = None     # GRBL has 2 movement modes: relative and absolute
         self.machine_id = 'cnc_000'
         self.baudrate = 0
