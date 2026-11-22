@@ -236,6 +236,11 @@ class grbl_node(Node):
                 'Command [ ' + cmd + ' ] rejected: ' + str(self.machine.decodeStatus(status)))
             goal_handle.abort()
             result.success = False
+        elif(cmd.strip() in self.machine.REALTIME_CHARS):
+            # ? ! ~ and soft reset act at once and queue no motion to wait for.
+            # (Waiting below after a '!' would see the Hold it just caused.)
+            goal_handle.succeed()
+            result.success = True
         elif(status.find('ok') > -1):
             # grbl device accepted the command
             # 'ok' only means it was parsed and queued, so wait out the motion
@@ -265,6 +270,17 @@ class grbl_node(Node):
                     self.machine.send(str('?'))
                     status_msg.status = 'Running ' + cmd
                     goal_handle.publish_feedback(status_msg)
+            end_state = self.machine.state.name.upper()
+            if(end_state in (self.machine.STATE.HOLD.name, self.machine.STATE.ALARM.name)):
+                # The motion did not run to its end: a feed hold ('!') is waiting
+                # for a cycle start ('~'), or a limit switch / driver alarm stopped it.
+                self.get_logger().error(
+                    'Command [ ' + cmd + ' ] did not complete, machine is in ' + end_state +
+                    (" (send '~' to resume)" if end_state == self.machine.STATE.HOLD.name
+                     else ' (home with $H)'))
+                goal_handle.abort()
+                result.success = False
+                return result
             goal_handle.succeed()
             result.success = True
         else:

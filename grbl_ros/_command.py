@@ -48,6 +48,9 @@ class command(object):
     RESPONSE_TIMEOUT = 5.0
     # $H is the exception: it does not answer until the homing cycle completes.
     HOMING_TIMEOUT = 120.0
+    # After an 'ALARM:N' raised by the command itself (a $H that fails), how long
+    # to keep reading for the terminal response that follows it.
+    ALARM_SETTLE = 1.0
     # GRBL 1.1 real-time characters. These are single bytes with no terminator;
     # the firmware picks them out of the serial stream in its RX ISR (serial.c)
     # so they never reach the line parser and never produce an 'ok'.
@@ -217,18 +220,37 @@ class command(object):
         if(timeout is None):
             # $H does not answer until the whole homing cycle has finished
             timeout = self.HOMING_TIMEOUT if cmd.startswith('$H') else self.RESPONSE_TIMEOUT
+        # Lines the controller sent on its own since the last exchange (an alarm
+        # from a limit switch, its [MSG:..], a banner). Read here they are logged
+        # as what they are; left in the buffer, the first of them would be taken
+        # for the reply to this command.
+        while(self.s.in_waiting):
+            line = self.s.readline().decode('utf-8', errors='replace').strip()
+            if(len(line) > 0):
+                self.handle_responses([line], cmd)
         self.s.write(str.encode(cmd + '\n'))
         deadline = time.monotonic() + timeout
+        alarm = None
         while(time.monotonic() < deadline):
             line = self.s.readline().decode('utf-8', errors='replace').strip()
             if(len(line) == 0):
                 # GRBL frames with \r\n and its banner opens with a blank line
+                if(alarm is not None):
+                    break
                 continue
             self.handle_responses([line], cmd)
-            if(line.startswith('ok') or
-               line.startswith('error:') or
-               line.startswith('ALARM:')):
-                return line
+            if(line.startswith('ok') or line.startswith('error:')):
+                # an alarm raised by this command is the answer the caller needs
+                return alarm if alarm is not None else line
+            if(line.startswith('ALARM:') and alarm is None):
+                # The command put the controller in alarm (a $H that cannot find
+                # the switch). Its terminal response still follows: 'ok' on GRBL,
+                # 'error:9' on grblX. Returning now left that line in the buffer
+                # as the reply to the next command, so read it first.
+                alarm = line
+                deadline = min(deadline, time.monotonic() + self.ALARM_SETTLE)
+        if(alarm is not None):
+            return alarm
         self.node.get_logger().error(
             'Timed out after ' + str(timeout) + 's waiting for a response to [ ' +
             str(cmd) + ' ]')
@@ -306,6 +328,10 @@ class command(object):
         state_msg = State()
         state_msg.header.stamp = self.node.get_clock().now().to_msg()
         state_msg.header.frame_id = self.machine_id
+        # GRBL 1.1 reports 'Hold:0' / 'Hold:1' and 'Door:0'..'Door:3'. Compared
+        # whole, those matched nothing below and left self.state at its previous
+        # value, so a feed hold during a move still read as RUN.
+        state = state.split(':')[0]
         # TODO(flynneva): should probably be a switch/case?
         if(state.upper() == self.STATE.IDLE.name):
             state_msg.state = self.STATE.IDLE
