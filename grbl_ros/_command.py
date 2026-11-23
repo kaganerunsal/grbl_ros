@@ -55,6 +55,10 @@ class command(object):
     # the firmware picks them out of the serial stream in its RX ISR (serial.c)
     # so they never reach the line parser and never produce an 'ok'.
     REALTIME_CHARS = ('?', '!', '~', '\x18')
+    # Feed hold and soft reset are how a move or a homing cycle is stopped. They
+    # are written at once, ahead of whatever holds the serial lock: $H keeps it
+    # until the homing cycle ends.
+    URGENT_CHARS = ('!', '\x18')
 
     def startup(self, machine_id, port, baud, acc, maxx, maxy, maxz,
                 spdf, spdx, spdy, spdz, stepsx, stepsy, stepsz):
@@ -164,6 +168,8 @@ class command(object):
             return 'error:no serial connection'
 
         cmd = gcode.strip()
+        if(cmd in self.URGENT_CHARS):
+            return self._send_urgent(cmd)
         # one response per command only holds if nobody interleaves with us
         with self._serial_lock:
             try:
@@ -174,6 +180,31 @@ class command(object):
                 self.node.get_logger().error(
                     'Serial error while sending [ ' + str(cmd) + ' ]: ' + str(err))
                 return 'error:serial'
+
+    def _send_urgent(self, cmd):
+        """
+        Send a feed hold or a soft reset without waiting for the serial lock.
+
+        Neither is answered, so the single byte cannot be taken for part of
+        another command's exchange. A thread waiting for a reply at that moment
+        (a homing cycle, up to HOMING_TIMEOUT) gets the alarm the reset raises,
+        or times out.
+        """
+        try:
+            self.s.write(str.encode(cmd))
+        except serial.serialutil.SerialException as err:
+            self.node.get_logger().error(
+                'Serial error while sending [ ' + repr(cmd) + ' ]: ' + str(err))
+            return 'error:serial'
+        if(cmd == '\x18'):
+            # soft reset reboots the firmware, so wait it out and drop the banner
+            with self._serial_lock:
+                time.sleep(self.BOOT_DELAY)
+                try:
+                    self.s.reset_input_buffer()
+                except serial.serialutil.SerialException:
+                    return 'error:serial'
+        return 'ok'
 
     def _send_realtime(self, cmd):
         """
@@ -186,13 +217,8 @@ class command(object):
         every following command then reads as its own response.
         """
         self.s.write(str.encode(cmd))
-        if(cmd == '\x18'):
-            # soft reset reboots the firmware, so wait it out and drop the banner
-            time.sleep(self.BOOT_DELAY)
-            self.s.reset_input_buffer()
-            return 'ok'
         if(cmd != '?'):
-            # ! (feed hold) and ~ (cycle start) produce no output at all
+            # ~ (cycle start) produces no output at all
             return 'ok'
         # ? is answered with a single status report line
         deadline = time.monotonic() + self.SERIAL_TIMEOUT
@@ -229,11 +255,16 @@ class command(object):
             if(len(line) > 0):
                 self.handle_responses([line], cmd)
         self.s.write(str.encode(cmd + '\n'))
+        homing = cmd.startswith('$H')
+        if(homing):
+            self._publish_homing()
         deadline = time.monotonic() + timeout
         alarm = None
         while(time.monotonic() < deadline):
             line = self.s.readline().decode('utf-8', errors='replace').strip()
             if(len(line) == 0):
+                if(homing):
+                    self._publish_homing()
                 # GRBL frames with \r\n and its banner opens with a blank line
                 if(alarm is not None):
                     break
@@ -255,6 +286,17 @@ class command(object):
             'Timed out after ' + str(timeout) + 's waiting for a response to [ ' +
             str(cmd) + ' ]')
         return 'error:timeout'
+
+    def _publish_homing(self):
+        """
+        Report the HOME state while $H is waiting for its reply.
+
+        The status poll cannot run during a homing cycle (this thread holds the
+        serial lock), so without this the state topic goes silent and a
+        subscriber cannot tell homing from a controller that is gone. Called at
+        every read timeout: once per SERIAL_TIMEOUT.
+        """
+        self.node.pub_state_.publish(self.handle_state('Home'))
 
     def handle_responses(self, responses, cmd):
         # iterate over each response line
