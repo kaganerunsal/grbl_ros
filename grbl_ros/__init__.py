@@ -51,6 +51,7 @@ class grbl(control, command, configure, logging):
         # GRBL speaks one response per command, so every write+read pair has to
         # be atomic. Action goals and the status timer both call send().
         self._serial_lock = threading.RLock()
+        self._reset_count = 0                # soft resets sent so far
         # Serial timings. Defaults live on the command mixin; the node
         # overwrites these from ROS parameters so they can be tuned per machine.
         self.BOOT_DELAY = command.BOOT_DELAY

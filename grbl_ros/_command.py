@@ -170,8 +170,14 @@ class command(object):
         cmd = gcode.strip()
         if(cmd in self.URGENT_CHARS):
             return self._send_urgent(cmd)
+        reset_count = self._reset_count
         # one response per command only holds if nobody interleaves with us
         with self._serial_lock:
+            if(cmd != '?' and reset_count != self._reset_count):
+                # A Ctrl-X came while this line waited for the port (behind a homing
+                # cycle). It clears everything queued: a $H still waiting here would
+                # otherwise start right after the operator's STOP.
+                return 'error:reset'
             try:
                 if(cmd in self.REALTIME_CHARS):
                     return self._send_realtime(cmd)
@@ -190,6 +196,8 @@ class command(object):
         (a homing cycle, up to HOMING_TIMEOUT) gets the alarm the reset raises,
         or times out.
         """
+        if(cmd == '\x18'):
+            self._reset_count += 1
         try:
             self.s.write(str.encode(cmd))
         except serial.serialutil.SerialException as err:

@@ -303,10 +303,17 @@ class grbl_node(Node):
         """
         if(self.machine.mode != self.machine.MODE.NORMAL or not self.machine.s):
             return
+        # A command is waiting for its reply ($H keeps the lock for the whole cycle).
+        # A poll blocked here would hold an executor thread, and five of them per
+        # second take them all: the feed hold or Ctrl-X of a STOP then waits too.
+        if(not self.machine._serial_lock.acquire(blocking=False)):
+            return
         try:
             self.machine.send('?')
         except Exception as err:  # noqa: BLE001 - a timer must never die
             self.get_logger().error('Status poll failed: ' + str(err))
+        finally:
+            self.machine._serial_lock.release()
 
     def streamCallback(self, goal_handle):
         """
@@ -400,7 +407,9 @@ class grbl_node(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = grbl_node()
-    executor = MultiThreadedExecutor()
+    # More than the 4 of a Pi 4: goals waiting behind a homing cycle each hold a thread,
+    # and a STOP must still find one.
+    executor = MultiThreadedExecutor(num_threads=8)
     rclpy.spin(node, executor)
     rclpy.shutdown()
 
