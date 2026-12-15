@@ -388,19 +388,33 @@ class grbl_node(Node):
         self.action_done_event.set()
 
     def stopCallback(self, request, response):
-        # stop steppers
-        if request.data == 's':
-            self.get_logger().info('Disabling steppers')
-            self.machine.disableSteppers()
-            # fire steppers
-        elif request.data == 'f':
-            self.get_logger().info('Enabling steppers')
-            self.machine.enableSteppers()
-        else:
+        """
+        Switch the stepper drivers off ('s', M18) or on ('f', M17).
+
+        success is true only if the controller answered 'ok'. Firmware without
+        M17 / M18 (standard GRBL 1.1) answers 'error:20'. Not a way to stop a
+        move: send '!' as a goal for that.
+        """
+        response.success = False
+        actions = {'s': self.machine.disableSteppers, 'f': self.machine.enableSteppers}
+        if request.machine_id not in ('', self.machine_id):
             self.get_logger().warn(
-                "Unknown stop request '" + str(request.data) + "', expected 's' or 'f'")
-        # rclpy requires the response object back; returning None (as this used
-        # to) raises inside the service handler on every call
+                "Stop request for machine '" + request.machine_id + "' ignored")
+        elif request.command not in actions:
+            self.get_logger().warn(
+                "Unknown stop request '" + request.command + "', expected 's' or 'f'")
+        # $H keeps the port for the whole homing cycle: refuse rather than switch
+        # the motors long after the request.
+        elif not self.machine._serial_lock.acquire(timeout=self.machine.RESPONSE_TIMEOUT):
+            self.get_logger().warn('Stop request refused: the controller is busy')
+        else:
+            try:
+                status = str(actions[request.command]())
+            finally:
+                self.machine._serial_lock.release()
+            response.success = status.startswith('ok')
+            self.get_logger().info(
+                "Stop request '" + request.command + "': " + self.machine.decodeStatus(status))
         return response
 
 
