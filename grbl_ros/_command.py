@@ -281,6 +281,10 @@ class command(object):
             if(line.startswith('ok') or line.startswith('error:')):
                 # an alarm raised by this command is the answer the caller needs
                 return alarm if alarm is not None else line
+            if(line.lower().startswith('grbl') or line.endswith('to unlock]')):
+                # Boot banner: the controller has restarted and will never answer this
+                # command. Waiting on, $H would report HOME for HOMING_TIMEOUT.
+                return alarm if alarm is not None else 'error:reset'
             if(line.startswith('ALARM:') and alarm is None):
                 # The command put the controller in alarm (a $H that cannot find
                 # the switch). Its terminal response still follows: 'ok' on GRBL,
