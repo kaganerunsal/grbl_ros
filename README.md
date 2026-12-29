@@ -41,7 +41,7 @@ colcon build
 Once built, just make sure you've sourced your overlay (`source /path/to/workspace/install/setup.bash`) and you should be able to start up the `grbl_ros` node:
 
 ```
-ros2 run grbl_ros grbl_node --ros-args --params-file /path/to/workspace/src/grbl_ros/config/cnc001.yaml
+ros2 run grbl_ros grbl_node --ros-args --params-file /path/to/workspace/src/grbl_ros/config/docking_tray_config.yaml
 ```
 
 Before you can command your GRBL device to move, most likely you'll need to unlock it using the `$X` command:

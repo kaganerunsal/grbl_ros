@@ -31,7 +31,7 @@ def generate_launch_description():
     config = os.path.join(
         get_package_share_directory('grbl_ros'),
         'config',
-        'cnc001.yaml')
+        'docking_tray_config.yaml')
 
     node = Node(
         package='grbl_ros',
